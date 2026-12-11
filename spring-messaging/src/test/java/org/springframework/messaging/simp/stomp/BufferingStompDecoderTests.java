@@ -16,11 +16,15 @@
 
 package org.springframework.messaging.simp.stomp;
 
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
 
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.Test;
 
 import org.springframework.messaging.Message;
@@ -208,8 +212,60 @@ class BufferingStompDecoderTests {
 				stompDecoder.decode(toByteBuffer(payload)));
 	}
 
+	@Test
+	void emptyChunksAreIgnored() {
+		BufferingStompDecoder stompDecoder = new BufferingStompDecoder(STOMP_DECODER, 128);
+
+		assertThat(stompDecoder.decode(toByteBuffer("SEND\ncontent-length:40\n\naaaaa"))).isEmpty();
+		for (int i = 0; i < 100; i++) {
+			assertThat(stompDecoder.decode(toByteBuffer(""))).isEmpty();
+		}
+
+		assertThat(stompDecoder).extracting("chunks", InstanceOfAssertFactories.COLLECTION).hasSize(1);
+	}
+
+	@Test
+	void bufferSizeIsNotRecalculatedForEachChunk() throws Exception {
+		BufferingStompDecoder stompDecoder = new BufferingStompDecoder(STOMP_DECODER, 128);
+		IterationCountingQueue chunks = new IterationCountingQueue();
+		Field field = BufferingStompDecoder.class.getDeclaredField("chunks");
+		field.setAccessible(true);
+		field.set(stompDecoder, chunks);
+
+		assertThat(stompDecoder.decode(toByteBuffer("SEND\ncontent-length:40\n\naaaaa"))).isEmpty();
+		assertThat(stompDecoder.getExpectedContentLength()).isEqualTo(40);
+		chunks.iterations = 0;
+
+		int bufferSize = stompDecoder.getBufferSize();
+		for (int i = 0; i < 10; i++) {
+			assertThat(stompDecoder.decode(toByteBuffer("a"))).isEmpty();
+			assertThat(stompDecoder.getBufferSize()).isEqualTo(++bufferSize);
+		}
+		assertThat(chunks.iterations).isZero();
+		assertThat(chunks.size()).isEqualTo(11);
+
+		List<Message<byte[]>> messages = stompDecoder.decode(toByteBuffer("a".repeat(25) + "\0"));
+		assertThat(messages).hasSize(1);
+		assertThat(messages.get(0).getPayload()).hasSize(40);
+		assertThat(stompDecoder.getBufferSize()).isZero();
+		assertThat(stompDecoder.getExpectedContentLength()).isNull();
+	}
+
 	private ByteBuffer toByteBuffer(String chunk) {
 		return ByteBuffer.wrap(chunk.getBytes(StandardCharsets.UTF_8));
+	}
+
+
+	@SuppressWarnings("serial")
+	private static class IterationCountingQueue extends LinkedBlockingQueue<ByteBuffer> {
+
+		private int iterations;
+
+		@Override
+		public Iterator<ByteBuffer> iterator() {
+			this.iterations++;
+			return super.iterator();
+		}
 	}
 
 }
